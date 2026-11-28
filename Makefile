@@ -994,7 +994,7 @@ asu.logs: ## Tail ASU server logs
 # its own. the restart drops the registry's in-memory blob cache after gc
 .PHONY: asu.registry.gc
 asu.registry.gc: ## Delete untagged images/blobs from the ASU registry volume
-	@$(ASU_COMPOSE) exec -T registry registry garbage-collect --delete-untagged /etc/docker/registry/config.yml
+	@$(ASU_COMPOSE) exec -T registry registry garbage-collect --delete-untagged /etc/distribution/config.yml
 	$(ASU_COMPOSE) restart registry
 
 # asu answers a repeated request (same request hash) from redis: a failure

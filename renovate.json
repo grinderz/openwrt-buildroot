@@ -67,6 +67,16 @@
         "redis/redis-stack-server"
       ],
       "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)-v(?<build>\\d+)$"
+    },
+    {
+      "description": "a new ubuntu LTS changes the host gcc and python of the OpenWrt source build: a PR only on request from the dashboard, after a manual build.yml run",
+      "matchPackageNames": [
+        "docker.io/ubuntu"
+      ],
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "dependencyDashboardApproval": true
     }
   ],
   "customManagers": [
