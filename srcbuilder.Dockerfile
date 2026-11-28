@@ -1,4 +1,4 @@
-FROM docker.io/ubuntu:24.04
+FROM docker.io/ubuntu:26.04
 
 SHELL ["/bin/bash", "-o", "errtrace", "-o", "pipefail", "-o", "noclobber", "-o", "errexit", "-o", "nounset", "-c"]
 ARG DEBIAN_FRONTEND=noninteractive
