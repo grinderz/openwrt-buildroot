@@ -994,7 +994,13 @@ asu.logs: ## Tail ASU server logs
 # its own. the restart drops the registry's in-memory blob cache after gc
 .PHONY: asu.registry.gc
 asu.registry.gc: ## Delete untagged images/blobs from the ASU registry volume
-	@$(ASU_COMPOSE) exec -T registry registry garbage-collect --delete-untagged /etc/distribution/config.yml
+	@# garbage-collect fails on a registry nothing was pushed to yet: the
+	# repositories directory only appears with the first asu.push.*
+	if ! $(ASU_COMPOSE) exec -T registry test -d /var/lib/registry/docker/registry/v2/repositories; then
+		echo "asu registry: nothing pushed yet, nothing to collect"
+		exit 0
+	fi
+	$(ASU_COMPOSE) exec -T registry registry garbage-collect --delete-untagged /etc/distribution/config.yml
 	$(ASU_COMPOSE) restart registry
 
 # asu answers a repeated request (same request hash) from redis: a failure
