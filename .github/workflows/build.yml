@@ -5,7 +5,7 @@ name: Build
 # same job, artifacts uploaded for local use (make ci.download RUN=<id>).
 # Devices (imagebuilder/<ver>/devices) are not built here: their custom
 # packages come from private hosts, build them locally from the artifacts
-# (profiles with private repositories only get opkg/apk warnings).
+# (public builds omit private feeds).
 on:
   workflow_dispatch:
     inputs:
@@ -29,15 +29,21 @@ permissions:
 jobs:
   matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       src: ${{ steps.matrix.outputs.src }}
       img: ${{ steps.matrix.outputs.img }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - id: matrix
+        env:
+          VERSIONS: ${{ inputs.versions }}
+          TARGETS: ${{ inputs.targets }}
         run: |
-          m=$(scripts/ci-matrix.sh "${{ inputs.versions }}" "${{ inputs.targets }}")
+          m=$(scripts/ci-matrix.sh "$VERSIONS" "$TARGETS")
           echo "$m" | jq .
           echo "src=$(jq -c .src <<< "$m")" >> "$GITHUB_OUTPUT"
           echo "img=$(jq -c .img <<< "$m")" >> "$GITHUB_OUTPUT"
@@ -59,6 +65,8 @@ jobs:
       SRC_SUBTARGET: ${{ matrix.subtarget }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: free disk space
         run: |
@@ -115,14 +123,16 @@ jobs:
       # every profile is attempted, the step fails at the end if any did
       - name: images
         if: ${{ inputs.images }}
+        env:
+          PROFILES: ${{ needs.matrix.outputs.img }}
         run: |
           profiles=$(jq -r --arg v "$OWRT_RELEASE" --arg t "$SRC_TARGET" --arg s "$SRC_SUBTARGET" \
             '.[] | select(.version == $v and .target == $t and .subtarget == $s) | .name' \
-            <<< '${{ needs.matrix.outputs.img }}')
+            <<< "$PROFILES")
           failed=""
           for p in $profiles; do
             echo "::group::img.src.profile.$p"
-            make img.src.profile."$p" || failed="$failed $p"
+            make img.src.profile."$p" CUSTOM_FEEDS=0 || failed="$failed $p"
             echo "::endgroup::"
           done
           if [ -n "$failed" ]; then

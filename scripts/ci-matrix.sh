@@ -12,7 +12,7 @@
 #        img.src.profile.<name> runs after that target's src build. Devices
 #        (imagebuilder/<ver>/devices) stay out of CI: their custom packages
 #        come from private hosts, they are built locally from the artifacts
-#        (profiles with private repositories only get opkg/apk warnings).
+#        (public profiles build with CUSTOM_FEEDS=0).
 set -o errexit -o nounset -o pipefail
 
 versions=${1:?usage: $0 <versions> <targets>}
@@ -20,10 +20,31 @@ targets=${2:-all}
 
 src_json='[]'
 img_json='[]'
+config_versions=''
 
 for version in $versions; do
     [ -f "versions/${version}.mk" ] || { echo "unknown version: ${version}" >&2; exit 1; }
-    for dir in srcbuilder/"${version}"/targets/*/*/; do
+    # Match CONFIG_DIR_VERSION in Make. Custom branches share the base
+    # configuration tree, but jobs and artifacts keep the requested name.
+    config_version=$(awk -v release="${version}" '
+        $1 == "OWRT_VERSION_MAJOR_MINOR" { base = $3 }
+        $1 == "OWRT_VERSION_PATCH" { patch = $3 }
+        END {
+            if (base == "") print release
+            else if (patch == "") print base
+            else print base "." patch
+        }
+    ' "versions/${version}.mk")
+    # ci.download places both jobs' ImageBuilder and SDK archives in
+    # the same directory. They have identical filenames across branches.
+    case " ${config_versions} " in
+        *" ${config_version} "*)
+            echo "shared artifact directory '${config_version}': run these branches separately" >&2
+            exit 1
+            ;;
+    esac
+    config_versions+=" ${config_version}"
+    for dir in srcbuilder/"${config_version}"/targets/*/*/; do
         [ -d "${dir}" ] || continue
         subtarget=$(basename "${dir}")
         target=$(basename "$(dirname "${dir}")")
@@ -37,7 +58,7 @@ for version in $versions; do
             '. + [{version: $v, target: $t, subtarget: $s}]' <<< "${src_json}")
     done
 
-    for cfg in imagebuilder/"${version}"/profiles/*/config.mk; do
+    for cfg in imagebuilder/"${config_version}"/profiles/*/config.mk; do
         [ -f "${cfg}" ] || continue
         name=$(basename "$(dirname "${cfg}")")
         target=$(awk '$1 == "CONFIG_TARGET" {print $3}' "${cfg}")

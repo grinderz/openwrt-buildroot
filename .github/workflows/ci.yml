@@ -19,18 +19,29 @@ jobs:
   # between releases, the pin keeps CI and the workstations on the same ruleset
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
-      SHELLCHECK_VERSION: 0.11.0
+      # Renovate updates the version and the Linux x86_64 archive checksum together.
+      SHELLCHECK_VERSION: 0.12.0
+      SHELLCHECK_SHA256: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v10.4.0
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          cache-dependency-glob: Makefile
 
-      - name: install shellcheck
+      - name: Install ShellCheck
+        working-directory: ${{ runner.temp }}
         run: |
-          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/shellcheck-v${SHELLCHECK_VERSION}.linux.x86_64.tar.xz" \
-            | sudo tar -xJ --strip-components=1 -C /usr/local/bin "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
-          shellcheck --version
+          release="shellcheck-v${SHELLCHECK_VERSION}"
+          archive="$release.linux.x86_64.tar.xz"
+          curl -fsSLo "$archive" "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/$archive"
+          echo "$SHELLCHECK_SHA256  $archive" | sha256sum --check --strict
+          tar -xJf "$archive" "$release/shellcheck"
+          echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
 
       - name: shellcheck
         run: make lint.shellcheck
@@ -47,13 +58,15 @@ jobs:
       - name: pre-commit
         run: make lint.pre-commit
 
-  # bats tests: scripts/ib-add-repos.sh against fake opkg/apk imagebuilder
-  # trees (the apk path has no public third-party repository to build with)
-  # and scripts/ci-matrix.sh
+  # Offline Bats tests cover opkg/apk fixtures, ASU publication, host
+  # settings, the build matrix and artifact pruning.
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: install bats
         run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends bats
@@ -65,8 +78,11 @@ jobs:
   # main pipelines (no docker, no sources needed)
   make-smoke:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: info per version
         run: |
@@ -78,9 +94,8 @@ jobs:
 
       # src.build.config / src.build enter the OpenWrt tree with a cleared
       # MAKEFLAGS (-n does not reach the sub-make), so of the src pipeline
-      # only the quilt step is dry-run; asu.cycle.* is left out as well:
-      # its $(MAKE) steps run under -n and the publish guard fetches
-      # profiles.json from downloads.openwrt.org
+      # only the quilt step is dry-run. The offline Bats tests exercise the
+      # official profile guard with a fake mirror.
       - name: dry-run pipelines
         run: |
           make -n src.patch SRC_TARGET=mediatek SRC_SUBTARGET=filogic > /dev/null
@@ -95,12 +110,15 @@ jobs:
   # commit count feeds PKG_RELEASE, irrelevant here)
   patches-apply:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         version: ['24.10.8', '25.12.6']
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: install quilt
         run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends quilt
@@ -122,6 +140,7 @@ jobs:
   # repositories-extra.conf points at private hosts are not built here
   imagebuilder:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -132,6 +151,8 @@ jobs:
             target: img.profile.cudy_ap3000-v1
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: install zstd
         run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends zstd

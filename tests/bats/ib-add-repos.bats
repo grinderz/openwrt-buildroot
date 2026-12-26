@@ -1,9 +1,7 @@
 #!/usr/bin/env bats
 
-# scripts/ib-add-repos.sh against fake imagebuilder trees. The apk path has
-# no public third-party repository to build with in CI (every 25.12 apk feed
-# of this project lives on private hosts), so the transformations are checked
-# here, without network or docker.
+# Exercise scripts/ib-add-repos.sh against fake imagebuilder trees without
+# Docker or network access. CI also builds images using the public feeds.
 
 bats_require_minimum_version 1.5.0
 
@@ -12,6 +10,11 @@ setup() {
     WS="${BATS_TEST_TMPDIR}/ws"
     IB="${WS}/ib"
     mkdir -p "${IB}" "${WS}/keys" "${WS}/home"
+    # Match the imagebuilder's GNU sed on macOS, where Homebrew calls it gsed.
+    if command -v gsed >/dev/null 2>&1; then
+        ln -s "$(command -v gsed)" "$BATS_TEST_TMPDIR/sed"
+        export PATH="$BATS_TEST_TMPDIR:$PATH"
+    fi
     # wget settings land in ~/.wgetrc of the image user
     export HOME="${WS}/home"
     cat > "${WS}/extra.conf" <<'EOF'
@@ -46,7 +49,15 @@ apk_tree() {
     grep -qF 'src/gz r_dir http://repo.example/feed/' repositories.conf
     grep -qF 'src/gz r_adb http://repo.example/other/packages.adb' repositories.conf
     [ ! -e keys ]
-    run ! grep -q check_signature repositories.conf
+    run grep -q check_signature repositories.conf
+    [ "$status" -eq 1 ]
+}
+
+@test "opkg: a missing final newline cannot join two repository entries" {
+    printf 'src/gz core https://example.org/core' > repositories.conf
+    "$SCRIPT" "$WS/extra.conf"
+    grep -Fxq 'src/gz core https://example.org/core' repositories.conf
+    grep -Fxq '# comment' repositories.conf
 }
 
 @test "apk: urls get /packages.adb on their own lines" {
@@ -74,7 +85,8 @@ EOF
     [[ "${stderr}" == *"skip it: src/gz r_two"* ]]
     [[ "${stderr}" != *"r_dir"* ]]
     [[ "${stderr}" != *"# comment"* ]]
-    run ! grep -q -e bare -e 'example/a' repositories
+    run grep -q -e bare -e 'example/a' repositories
+    [ "$status" -eq 1 ]
 }
 
 @test "apk: keys copied, --allow-untrusted forced, wget tries limited" {
@@ -86,9 +98,11 @@ EOF
     [[ "${output}" == *"apk key: ci.pem"* ]]
     [[ "${output}" == *"allow-untrusted forced"* ]]
     [ -f keys/ci.pem ]
+    # shellcheck disable=SC2016  # literal make text
     grep -qF 'APK:=$(call apk,$(TARGET_DIR)) --allow-untrusted' Makefile
     grep -qx 'tries = 2' "${HOME}/.wgetrc"
-    run ! grep -q CONFIG_SIGNATURE_CHECK Makefile
+    run grep -q CONFIG_SIGNATURE_CHECK Makefile
+    [ "$status" -eq 1 ]
 }
 
 @test "apk: IB_APK_ALLOW_UNTRUSTED=0 leaves the Makefile alone" {

@@ -18,21 +18,25 @@ into the imagebuilder image) are mirrored the same way: their index.json
 index.json feed and registered in feeds.conf, so owut's version checks see
 them too.
 
-Usage: asu-merge-feed-indexes.py <meta_version_dir> <official_version_url> \
-           [repositories-extra.conf ...] [--self-url <public metadata url>]
-  e.g. asu-merge-feed-indexes.py asu/metadata/releases/24.10.8 \
-           https://downloads.openwrt.org/releases/24.10.8 \
-           imagebuilder/24.10.8/repositories-extra.conf
+Usage: asu-merge-feed-indexes.py [--self-url <public metadata url>] \
+           <meta_version_dir> <official_version_url> [repositories-extra.conf ...]
+For a tree managed by Make, pass the same --self-url and all the release's
+repository files. See the README for a read-only --check-sources example.
 """
 
 import argparse
+import hashlib
+import http.client
 import json
 import os
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+from extra_repos import UPSTREAM, render
 
 # the publish log is usually a redirected file: with block buffering the
 # retry/timeout lines show up only at exit, minutes after they happened
@@ -56,10 +60,6 @@ extra_failures: list[str] = []
 # (repositories-extra.conf, line) already warned about as malformed
 _bad_lines: set[tuple[str, str]] = set()
 
-# repositories-extra.conf spelling of this host's asu metadata server, the
-# Makefile renders it to ASU_UPSTREAM_CUSTOM for the imagebuilder
-SELF_URL_PLACEHOLDER = "@ASU_UPSTREAM_CUSTOM@"
-
 
 def fetch(
     url: str, quiet_404: bool = False, failures: list[str] | None = None
@@ -67,6 +67,10 @@ def fetch(
     if failures is None:
         failures = fetch_failures
     if url in _fetch_cache:
+        # A URL can be both an optional mirror and a required official
+        # index. A cached timeout is still an error for the second caller.
+        if url in extra_failures and url not in failures:
+            failures.append(url)
         return _fetch_cache[url]
     body = None
     for attempt in range(1, FETCH_TRIES + 1):
@@ -83,7 +87,7 @@ def fetch(
                     print(f"   ! {url}: {e}")
                 break
             print(f"   ! {url}: {e}")
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
+        except (http.client.HTTPException, OSError) as e:
             print(f"   ! {url}: {e}")
         if attempt < FETCH_TRIES:
             time.sleep(FETCH_RETRY_DELAY)
@@ -107,10 +111,18 @@ def fetch_index(
     if raw is None:
         return None
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError as e:
+        index = json.loads(raw)
+        packages = index.get("packages") if isinstance(index, dict) else None
+        if not isinstance(packages, dict) or not all(
+            isinstance(v, str) and v for v in packages.values()
+        ):
+            raise ValueError("invalid package index")
+    except ValueError as e:
         print(f"   ! {url}: {e}")
+        if failures is None:
+            fetch_failures.append(url)
         return None
+    return index
 
 
 def dpkg_vercmp(a: str, b: str) -> int:
@@ -203,6 +215,7 @@ def parse_packages(raw: str, arch: str | None = None) -> dict[str, str]:
             name
             and version
             and (arch is None or pkg_arch is None or pkg_arch in (arch, "all"))
+            and (name not in packages or dpkg_vercmp(version, packages[name]) > 0)
         ):
             packages[name] = version
 
@@ -223,7 +236,8 @@ def fetch_extra_packages(url: str, arch: str) -> dict[str, str] | None:
     index.json first: apk repositories (25.12+) ship it next to the binary
     packages.adb, and buildbot-style opkg repositories next to Packages.
     Plain opkg repositories only have Packages, parsed as a fallback.
-    None when neither could be fetched. Every arch dir sees every
+    None when neither could be fetched or the index is for another arch.
+    An empty matching JSON index is an explicit removal. Every arch sees every
     repositories-extra.conf line, so entries built for a different
     architecture are dropped.
     """
@@ -231,26 +245,32 @@ def fetch_extra_packages(url: str, arch: str) -> dict[str, str] | None:
     if index is not None:
         index_arch = index.get("architecture")
         if index_arch and index_arch not in (arch, "all"):
-            return {}
+            return None
         return dict(index.get("packages", {}))
     raw = fetch(f"{url}/Packages", failures=extra_failures)
     if raw is None:
         return None
-    return parse_packages(raw.decode(), arch)
+    try:
+        text = raw.decode()
+    except UnicodeDecodeError:
+        print("   ! Invalid UTF-8 in extra Packages index")
+        return None
+    return parse_packages(text, arch) or None
 
 
 def mirror_extra_repos(
-    arch_dir: Path, repo_files: list[str], self_urls: list[str]
+    arch_dir: Path,
+    repo_files: dict[str, list[str]],
+    self_urls: list[str],
+    *,
+    write_feeds: bool,
 ) -> None:
     feeds_conf = arch_dir / "feeds.conf"
-    feeds_text = feeds_conf.read_text() if feeds_conf.is_file() else ""
-    # feeds written during this run: the first write replaces whatever a
-    # previous run left (dropping packages meanwhile removed upstream),
-    # later same-named writes merge (see below)
-    written: set[str] = set()
+    feeds_text = feeds_conf.read_text() if write_feeds and feeds_conf.is_file() else ""
+    seen: set[tuple[str, str]] = set()
 
-    for repo_file in repo_files:
-        for line in Path(repo_file).read_text().splitlines():
+    for repo_file, lines in repo_files.items():
+        for line in lines:
             fields = line.split()
             if not fields or fields[0].startswith("#"):
                 continue
@@ -273,43 +293,80 @@ def mirror_extra_repos(
             # the asu metadata server, written as @ASU_UPSTREAM_CUSTOM@): their
             # packages are published here directly, and the server is not up
             # yet while publishing
-            if url.startswith(SELF_URL_PLACEHOLDER) or any(
-                url.startswith(s) for s in self_urls
+            # nginx-cors.conf routes only these paths to the metadata server.
+            # A separate mirror may share its origin under e.g. /openwrt/.
+            if url.startswith(UPSTREAM) or any(
+                url.startswith((s + "releases/", s + "snapshots/")) for s in self_urls
             ):
                 print(f" - extra {feed}: served by this metadata tree, skipped")
                 continue
 
+            # Multiple URLs can contribute to one feed (e.g. modemfeed).
+            # Refresh each independently so a failure preserves only that
+            # URL's last good packages. Keep private URLs out of filenames.
+            if (feed, url) in seen:
+                continue
+            seen.add((feed, url))
+            feed_dir = arch_dir / feed
+            key = hashlib.sha256(url.encode()).hexdigest()
+            index_file = feed_dir / f".asu-extra-{key}.json"
             packages = fetch_extra_packages(url, arch_dir.name)
             if packages is None:
-                kept = (arch_dir / feed / "index.json").is_file()
+                kept = index_file.is_file()
                 print(
-                    f" - extra {feed}: no index.json / Packages fetched, "
+                    f" - extra {feed}: no usable index for {arch_dir.name}, "
                     + ("previous index kept" if kept else "skipped")
                 )
                 continue
-            if not packages:
+            if not packages and not index_file.is_file():
                 print(f" - extra {feed}: no {arch_dir.name} packages, skipped")
                 continue
-            feed_dir = arch_dir / feed
             feed_dir.mkdir(exist_ok=True)
-            index_file = feed_dir / "index.json"
-            # profiles for different archs may reuse a feed name with
-            # different urls ("modemfeed") — merge same-run duplicates
-            # instead of overwriting, or the last url's arch-filtered
-            # subset wins; cross-run state is replaced, not merged
-            if feed in written and index_file.is_file():
-                existing = json.loads(index_file.read_text()).get("packages", {})
-                packages = merge_packages(existing, packages)
-            written.add(feed)
-            write_atomic(
-                index_file,
-                json.dumps({"architecture": arch_dir.name, "packages": packages}),
-            )
-            if f"src/gz {feed} " not in feeds_text:
+            text = json.dumps({"architecture": arch_dir.name, "packages": packages})
+            write_atomic(index_file, text)
+            served = feed_dir / "index.json"
+            if not served.is_file() or (feed_dir / ".asu-retired").is_file():
+                write_atomic(served, text)
+            # A mirrored extra repository can also use an official feed name.
+            (feed_dir / ".asu-official").unlink(missing_ok=True)
+            (feed_dir / ".asu-retired").unlink(missing_ok=True)
+            if write_feeds and f"src/gz {feed} " not in feeds_text:
+                if feeds_text and not feeds_text.endswith("\n"):
+                    feeds_text += "\n"
                 feeds_text += f"src/gz {feed} {url}\n"
             print(f" - extra {arch_dir.name}/{feed}: {len(packages)} packages")
 
-    write_atomic(feeds_conf, feeds_text)
+    if write_feeds:
+        write_atomic(feeds_conf, feeds_text)
+
+
+def save_direct_source(directory: Path) -> None:
+    """Keep an unmanaged input before the first merge rewrites its index."""
+    source = directory / ".asu-source.json"
+    index = directory / "index.json"
+    if (
+        index.is_file()
+        and not source.exists()
+        and not (directory / ".asu-official").exists()
+        and not (directory / ".asu-retired").exists()
+        and not any(directory.glob(".asu-extra-*.json"))
+    ):
+        write_atomic(source, index.read_text())
+
+
+def local_index(feed_dir: Path) -> dict | None:
+    """Rebuild from the inputs, before official overrides and deduplication."""
+    data = None
+    # The release marker binds this directory to a fixed set of URLs.
+    extras = sorted(feed_dir.glob(".asu-extra-*.json"))
+    for source in (feed_dir / ".asu-source.json", *extras):
+        if source.is_file():
+            index = json.loads(source.read_text())
+            if data is None:
+                data = index
+            else:
+                data["packages"] = merge_packages(data["packages"], index["packages"])
+    return data
 
 
 def dedupe_feed_indexes(arch_dir: Path) -> None:
@@ -323,6 +380,8 @@ def dedupe_feed_indexes(arch_dir: Path) -> None:
     indexes: dict[Path, dict] = {}
     best: dict[str, str] = {}
     for index_file in sorted(arch_dir.glob("*/index.json")):
+        if (index_file.parent / ".asu-retired").is_file():
+            continue
         data = json.loads(index_file.read_text())
         indexes[index_file] = data
         for name, version in data.get("packages", {}).items():
@@ -333,6 +392,8 @@ def dedupe_feed_indexes(arch_dir: Path) -> None:
     for index_file, data in indexes.items():
         packages = data.get("packages", {})
         drop = [n for n, v in packages.items() if v != best[n]]
+        if not drop:
+            continue
         for name in drop:
             del packages[name]
         removed += len(drop)
@@ -341,37 +402,185 @@ def dedupe_feed_indexes(arch_dir: Path) -> None:
         print(f" - {arch_dir.name}: dropped {removed} lower-version duplicates")
 
 
+def install_marker(marker: Path, expected: str) -> None:
+    """Expose a complete marker without replacing a competing publisher's."""
+    try:
+        with tempfile.TemporaryDirectory(dir=marker.parent, prefix=".bind-") as tmp:
+            staged = Path(tmp) / marker.name
+            with staged.open("w") as stream:
+                stream.write(expected)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(staged, marker)
+            except FileExistsError:
+                raise SystemExit(
+                    f"ASU source marker already exists at {marker}. "
+                    "Wait for any active publication to finish and recheck the sources."
+                ) from None
+            except OSError as error:
+                raise SystemExit(
+                    f"Cannot create hard link for {marker}: {error.strerror}. "
+                    "The ASU metadata filesystem must support hard links."
+                ) from None
+    except OSError as err:
+        raise SystemExit(f"Cannot prepare ASU source marker {marker}: {err}") from None
+
+
+def bind_sources(
+    meta_dir: Path,
+    official_url: str,
+    repo_files: dict[str, list[str]],
+    self_urls: list[str],
+    *,
+    check_only: bool,
+    source_only: bool,
+) -> None:
+    """Check release identity, binding a fresh tree only when ready to publish."""
+    entries = sorted(
+        {
+            tuple(line.split())
+            for lines in repo_files.values()
+            for line in lines
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+    )
+    # The release is served by nginx. Keep the resolved URLs out of this file.
+    identity = [official_url, sorted(self_urls), entries]
+    # Older markers with no self URL or feeds could mean either a pure
+    # source build or a direct merge. Never guess which files they contain.
+    if not self_urls and not entries:
+        identity.append("source-only" if source_only else "merge")
+    sources = json.dumps(identity)
+    expected = hashlib.sha256(sources.encode()).hexdigest() + "\n"
+    marker = meta_dir / ".asu-feed-sources"
+    if marker.is_file():
+        if marker.read_text() == expected:
+            return
+    elif not any((meta_dir / "packages").glob("*/feeds.conf")):
+        # A fresh src tree can contain local indexes but no published feed list.
+        if check_only:
+            return
+        meta_dir.mkdir(parents=True, exist_ok=True)
+        install_marker(marker, expected)
+        return
+    raise SystemExit(
+        f"ASU feed sources changed or unknown in {meta_dir}. "
+        "Check ASU_MERGE_INDEXES (use 1 for both source and official targets), "
+        "--self-url and the repository entries of every profile and device. "
+        "For an intentional switch or a missing marker, move the release "
+        "directory outside the served tree and republish all its targets. "
+        "Existing feeds were not removed."
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Merge official OpenWrt feed indexes into asu metadata"
+    )
+    sources = parser.add_mutually_exclusive_group()
+    sources.add_argument(
+        "--check-sources",
+        action="store_true",
+        help="reject incompatible sources without creating a release or marker",
+    )
+    sources.add_argument(
+        "--prepare-sources",
+        action="store_true",
+        help="check or initialize the source marker before publishing any metadata",
+    )
+    parser.add_argument(
+        "--source-only",
+        action="store_true",
+        help="check or prepare a local-only tree that must never be merged",
     )
     parser.add_argument("meta_dir", type=Path)
     parser.add_argument("official_url")
     parser.add_argument("extra_repo_files", nargs="*")
     parser.add_argument(
+        "--no-feed-list",
+        action="store_true",
+        help="leave feeds.conf to the publisher so it can use its own mirror URLs",
+    )
+    parser.add_argument(
+        "--staged-arch",
+        type=Path,
+        help="directory of official indexes already validated by the publisher",
+    )
+    parser.add_argument(
+        "--staged-target",
+        help="target/subtarget whose validated official core was just installed",
+    )
+    parser.add_argument(
         "--self-url",
         action="append",
         default=[],
         metavar="URL",
-        help="public url prefix of this metadata server; extra repositories "
-        "under it are skipped (served from the published tree itself)",
+        help="public base URL of the metadata server (skip its releases/ and "
+        "snapshots/ trees, but allow other paths on the same host)",
     )
     args = parser.parse_args()
+    bind_only = args.check_sources or args.prepare_sources
+    if args.source_only and (not bind_only or args.self_url or args.extra_repo_files):
+        parser.error("--source-only requires a source check without extra inputs")
     self_urls = [u.rstrip("/") + "/" for u in args.self_url if u]
 
     meta_dir = args.meta_dir
     official_url = args.official_url.rstrip("/")
-    extra_repo_files = [f for f in args.extra_repo_files if Path(f).is_file()]
+    extra_repo_files = {
+        f: render(Path(f).read_text()).splitlines()
+        for f in args.extra_repo_files
+        if Path(f).is_file()
+    }
+
+    packages_dir = meta_dir / "packages"
+    if not bind_only and not packages_dir.is_dir():
+        print(f"no packages dir: {packages_dir}")
+        return 1
+
+    bind_sources(
+        meta_dir,
+        official_url,
+        extra_repo_files,
+        self_urls,
+        check_only=args.check_sources,
+        source_only=args.source_only,
+    )
+    if bind_only:
+        return 0
+
+    # Reuse the exact bytes that passed validation, without a second request.
+    if args.staged_arch:
+        for path in args.staged_arch.iterdir():
+            feed = f"{args.staged_arch.name}/{path.name}"
+            url = f"{official_url}/packages/{feed}/index.json"
+            _fetch_cache[url] = path.read_bytes()
 
     # target packages (openwrt_core): toolchain runtime libs like libatomic
     # exist upstream but are absent from a src build unless selected
-    for target_index in sorted((meta_dir / "targets").glob("*/*/packages/index.json")):
-        target = "/".join(target_index.parts[-4:-2])
-        official = fetch_index(f"{official_url}/targets/{target}/packages/index.json")
-        if official is None:
-            print(f" - targets/{target}: no official index, keeping local as-is")
+    for core in sorted((meta_dir / "targets").glob("*/*/packages")):
+        target = "/".join(core.parts[-3:-1])
+        target_index = core / "index.json"
+        source = core / ".asu-source.json"
+        official_only = (core / ".asu-official").is_file()
+        if official_only and target == args.staged_target:
             continue
-        local = json.loads(target_index.read_text())
+        if not source.is_file() and not target_index.is_file():
+            continue
+        save_direct_source(core)
+        url = f"{official_url}/targets/{target}/packages/index.json"
+        official = fetch_index(url)
+        if official is None:
+            if url not in fetch_failures and source.is_file():
+                # Custom targets can legitimately have no official counterpart.
+                write_atomic(target_index, source.read_text())
+            print(f" - targets/{target}: no official index, skipping merge")
+            continue
+        if official_only:
+            # Merging a past mirror back in would resurrect withdrawn packages.
+            write_atomic(target_index, json.dumps(official))
+            continue
+        local = json.loads(source.read_text())
         local_packages = local.get("packages", {})
         merged = merge_packages(official.get("packages", {}), local_packages)
         local["packages"] = merged
@@ -381,44 +590,48 @@ def main() -> int:
             f" + official {len(official.get('packages', {}))} -> {len(merged)}"
         )
 
-    packages_dir = meta_dir / "packages"
-    if not packages_dir.is_dir():
-        print(f"no packages dir: {packages_dir}")
-        return 1
-
     for arch_dir in sorted(p for p in packages_dir.iterdir() if p.is_dir()):
+        # A mirror may use the very same feed name as a local build.
+        for index in arch_dir.glob("*/index.json"):
+            save_direct_source(index.parent)
         if extra_repo_files:
-            mirror_extra_repos(arch_dir, extra_repo_files, self_urls)
+            mirror_extra_repos(
+                arch_dir, extra_repo_files, self_urls, write_feeds=not args.no_feed_list
+            )
+        manifest = arch_dir / ".asu-official-feeds"
+        listed = set(manifest.read_text().splitlines()) if manifest.is_file() else None
         for feed_dir in sorted(p for p in arch_dir.iterdir() if p.is_dir()):
-            feed = f"{arch_dir.name}/{feed_dir.name}"
-            # third-party feed dirs (mirrored above) have no official
-            # counterpart: a 404 here is expected, not worth a line
-            official = fetch_index(
-                f"{official_url}/packages/{feed}/index.json", quiet_404=True
-            )
-            if official is None:
-                print(f" - {feed}: no official index, keeping local as-is")
+            if (feed_dir / ".asu-retired").is_file():
                 continue
-
-            local_file = feed_dir / "index.json"
-            # a feed the src build did not touch starts as a copy of the
-            # official header (architecture, version: v2 marks ABI-free names)
-            local = (
-                json.loads(local_file.read_text())
-                if local_file.is_file()
-                else {k: v for k, v in official.items() if k != "packages"}
-                | {"packages": {}}
-            )
-
-            local_packages = local.get("packages", {})
-            merged = merge_packages(official.get("packages", {}), local_packages)
-            local["packages"] = merged
-            write_atomic(local_file, json.dumps(local))
-            print(
-                f" - {feed}: local {len(local_packages)}"
-                f" + official {len(official.get('packages', {}))}"
-                f" -> {len(merged)}"
-            )
+            data = local_index(feed_dir)
+            if data is None and not (feed_dir / "index.json").is_file():
+                # An empty build directory does not declare a feed.
+                continue
+            feed = f"{arch_dir.name}/{feed_dir.name}"
+            # Source-only trees have no manifest, so probe each feed as before.
+            # A removed official name can still have an outdated URL returning 200.
+            official = None
+            if listed is None or feed_dir.name in listed:
+                url = f"{official_url}/packages/{feed}/index.json"
+                official = fetch_index(url, quiet_404=listed is None)
+                if official is None and (listed is not None or url in fetch_failures):
+                    if url not in fetch_failures:
+                        fetch_failures.append(url)
+                    continue
+            local_count = len(data["packages"]) if data else 0
+            official_count = len(official["packages"]) if official else 0
+            if data is None:
+                data = official
+            elif official is not None:
+                data["packages"] = merge_packages(
+                    official["packages"], data["packages"]
+                )
+            if data is not None:
+                write_atomic(feed_dir / "index.json", json.dumps(data))
+                print(
+                    f" - {feed}: local {local_count} + official {official_count}"
+                    f" -> {len(data['packages'])}"
+                )
 
         dedupe_feed_indexes(arch_dir)
 
@@ -430,10 +643,7 @@ def main() -> int:
         for url in extra_failures:
             print(f"   ! {url}")
     if fetch_failures:
-        print(
-            f"{len(fetch_failures)} official url(s) unreachable"
-            f" after {FETCH_TRIES} tries:"
-        )
+        print(f"{len(fetch_failures)} official index(es) unreachable or invalid:")
         for url in fetch_failures:
             print(f"   ! {url}")
         print("published indexes may be incomplete, re-run the publish")
