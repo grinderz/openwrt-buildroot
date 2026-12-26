@@ -22,9 +22,9 @@ setup() {
     # profile, device and official-cycle images are separate groups
     touch "${A}/img/1.0/openwrt-1.0-ramips-mt7621-securifi_almond-3s-s-2026-01-01.tar.zst" \
         "${A}/img/1.0/openwrt-1.0-ramips-mt7621-securifi_almond-3s-s-2026-01-02.tar.zst" \
-        "${A}/img/1.0/openwrt-1.0-ramips-mt7621-securifi_almond-3s-rtr3-s-2026-01-01.tar.zst" \
-        "${A}/img/1.0/openwrt-1.0-ramips-mt7621-securifi_almond-3s-rtr3-o-2026-01-01.tar.zst" \
-        "${A}/img/1.0/openwrt-1.0-ramips-mt7621-securifi_almond-3s-rtr3-s-2026-01-02.tar.zst"
+        "${A}/img/1.0/openwrt-1.0-ramips-mt7621-securifi_almond-3s-demo1-s-2026-01-01.tar.zst" \
+        "${A}/img/1.0/openwrt-1.0-ramips-mt7621-securifi_almond-3s-demo1-o-2026-01-01.tar.zst" \
+        "${A}/img/1.0/openwrt-1.0-ramips-mt7621-securifi_almond-3s-demo1-s-2026-01-02.tar.zst"
     touch "${A}/img/2.0/tmp/not-an-archive-2026-01-01.txt" \
         "${A}/logs/src-1.0-ramips-mt7621-2026-01-01.tar.zst"
 }
@@ -33,7 +33,7 @@ setup() {
     run "${SCRIPT}" "${A}"
 
     [ "${status}" -eq 0 ]
-    [ "${output}" = "${A}/img/1.0/openwrt-1.0-ramips-mt7621-securifi_almond-3s-rtr3-s-2026-01-01.tar.zst
+    [ "${output}" = "${A}/img/1.0/openwrt-1.0-ramips-mt7621-securifi_almond-3s-demo1-s-2026-01-01.tar.zst
 ${A}/img/1.0/openwrt-1.0-ramips-mt7621-securifi_almond-3s-s-2026-01-01.tar.zst
 ${A}/src/1.0/openwrt-1.0-ramips-mt7621-2026-01-01.tar.zst
 ${A}/src/1.0/openwrt-1.0-ramips-mt7621-2026-01-02.tar.zst" ]
@@ -63,4 +63,25 @@ ${A}/src/1.0/openwrt-1.0-ramips-mt7621-2026-01-02.tar.zst" ]
     run "${SCRIPT}" "${A}" two
     [ "${status}" -eq 1 ]
     [[ "${output}" == *"keep must be a number"* ]]
+}
+
+@test "unknown package cleanup goals keep the last build and never start Docker" {
+    unset MAKEFLAGS MFLAGS MAKEOVERRIDES XDG_BUILDROOT
+    export HOME="$BATS_TEST_TMPDIR/home" XDG_CONFIG_HOME="$BATS_TEST_TMPDIR/config"
+    cd "$BATS_TEST_TMPDIR" || return
+    cp -R "$REPO"/{Makefile,versions} .
+    export PATH="$PWD:$PATH"
+    printf '#!/bin/sh\necho called >> calls\nexit 9\n' > docker
+    chmod +x docker
+    mkdir -p artifacts/pkg/25.12.6/tmp
+    touch artifacts/pkg/25.12.6/tmp/keep
+    for goal in pkg.clean pkg.clean. pkg.clean.unknown; do
+        run make "$goal" OWRT_RELEASE=25.12.6
+        [ "$status" -ne 0 ]
+        [[ "$output" == *"Unknown package cleanup target"* ]]
+        [ -f artifacts/pkg/25.12.6/tmp/keep ]
+        [ ! -e calls ]
+    done
+    make pkg.clean.tmp OWRT_RELEASE=25.12.6
+    [ ! -d artifacts/pkg/25.12.6/tmp ]
 }

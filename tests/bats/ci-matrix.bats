@@ -46,6 +46,32 @@ setup() {
     [ "$(jq -r '[.img[].name] | join(" ")' <<< "${output}")" = "beta" ]
 }
 
+@test "fixture: a named patch release uses its numeric configuration directory" {
+    printf 'OWRT_VERSION_MAJOR_MINOR := 1\nOWRT_VERSION_PATCH := 0\n' > versions/custom.mk
+    run "$SCRIPT" custom x86/64
+    [ "$status" -eq 0 ]
+    [ "$(jq -r '.img[0] | .version + "/" + .name' <<< "$output")" = custom/beta ]
+}
+
+@test "custom branches share config directories without losing their job names" {
+    cd "${REPO}" || return
+    run "${SCRIPT}" "24.10.8 master-almond3s cudy-ap3000-motorcomm-24.10" all
+    [ "$status" -eq 0 ]
+    jq -e '
+        (.src | any(.version == "24.10.8" and .target == "x86")) and
+        (.src | any(.version == "master-almond3s" and .target == "ramips")) and
+        (.img | any(.version == "master-almond3s" and .name == "securifi_almond-3s")) and
+        (.img | any(.version == "cudy-ap3000-motorcomm-24.10" and .name == "cudy_ap3000-v1"))
+    ' <<< "$output"
+}
+
+@test "branches sharing ImageBuilder output cannot overwrite one another in a run" {
+    cd "${REPO}" || return
+    run "${SCRIPT}" "master master-almond3s" ramips/mt7621
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"shared artifact directory 'master'"* ]]
+}
+
 @test "targets filter matching nothing fails" {
     run "${SCRIPT}" "1.0" "sunxi/cortexa53"
 

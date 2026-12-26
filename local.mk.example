@@ -1,6 +1,8 @@
-# local user config: copy to local.mk (gitignored) and adjust.
-# Loaded by the Makefile before anything else; command-line variables
-# (make SRC_TARGET=...) still override these values.
+# Copy to $(XDG_BUILDROOT)/config.mk for workstation defaults or to
+# local.mk (gitignored) for a standalone checkout.
+# Even make help copies the XDG file to local.mk unless local.mk is newer.
+# Identical copies are read once. A newer, different local.mk overrides XDG.
+# Command-line variables (make SRC_TARGET=...) override both files.
 
 OWRT_RELEASE := 24.10.8
 SRC_TARGET := ramips
@@ -8,8 +10,13 @@ SRC_SUBTARGET := mt7621
 
 # public URL of the asu proxy: must be reachable by the asu server, the
 # routers (owut resolves upstream_url itself) and nested podman builders.
-# Normally comes from ~/.config/openwrt-buildroot/config.mk (~/sync/dotfiles)
+# Normally comes from ~/.config/openwrt-buildroot/config.mk
 #ASU_UPSTREAM_CUSTOM := http://192.0.2.1:8000
+
+# Profiles with private package feeds (and ASU index merging for their
+# releases) require both settings. Set CUSTOM_FEEDS=0 for public builds.
+#CUSTOM_FEED_BASE := https://packages.example.org/openwrt
+#CUSTOM_FEED_PREFIX := lab
 
 # merge official/third-party feed indexes into published metadata during
 # asu.meta.publish; 0 = publish pure src indexes
@@ -19,7 +26,7 @@ ASU_MERGE_INDEXES := 1
 ARCHIVE_ZSTD_OPTS := -T0 -3
 
 # rsync destination for make deploy / deploy.diff (build host checkout).
-# Normally comes from ~/.config/openwrt-buildroot/config.mk (~/sync/dotfiles)
+# Normally comes from ~/.config/openwrt-buildroot/config.mk
 #DEPLOY_DEST := user@buildhost:/home/user/src/openwrt-buildroot
 
 # docker image names: official builder/sdk (mirror them if quay is slow or

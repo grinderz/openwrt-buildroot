@@ -24,6 +24,12 @@ keys=${2:-}
 
 [ -s "$conf" ] || exit 0
 
+# Only rendered configurations belong in imagebuilder containers.
+if grep -Eq '^[[:space:]]*src/gz[[:space:]].*@(CUSTOM_FEED_(BASE|PREFIX)|ASU_UPSTREAM_CUSTOM)@' "$conf"; then
+    echo "ERROR: unrendered repository placeholders in $conf" >&2
+    exit 1
+fi
+
 # the apk path below and the asu index merge only take src/gz lines: a bare
 # apk url (.../packages.adb) has no feed name and would vanish silently
 awk 'NF && $1 !~ /^#/ && ($1 != "src/gz" || NF != 3) {
@@ -32,6 +38,7 @@ awk 'NF && $1 !~ /^#/ && ($1 != "src/gz" || NF != 3) {
 
 if [ -f repositories.conf ]; then
     echo " - custom repositories (opkg)"
+    [ -z "$(tail -c1 repositories.conf)" ] || echo >> repositories.conf
     cat "$conf" >> repositories.conf
     sed -i '/check_signature/d' repositories.conf
 elif [ -f repositories ]; then
