@@ -1690,7 +1690,7 @@ PRE_COMMIT ?= uvx pre-commit@$(PRE_COMMIT_VERSION)
 RUFF_VERSION ?= 0.17.8
 RUFF ?= uvx ruff@$(RUFF_VERSION)
 # hadolint is not packaged everywhere, docker is a requirement anyway
-HADOLINT_IMAGE ?= hadolint/hadolint:v2.17.0
+HADOLINT_IMAGE ?= hadolint/hadolint:v2.20.0
 # build trees, artifacts and served metadata are not ours to lint
 SHELLCHECK_EXCLUDE := -path ./.git -o -path ./artifacts -o -path ./openwrt -o -path './openwrt-*' \
 	-o -path ./asu/metadata -o -path ./asu/public
